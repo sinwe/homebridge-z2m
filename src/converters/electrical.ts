@@ -171,13 +171,17 @@ export class ElectricalSensorHandler implements ServiceHandler {
         ) => new (
           type: string,
           accessory: unknown,
-          options?: { storage?: string; log?: BasicLogger; filename?: string }
+          options?: { storage?: string; log?: BasicLogger; filename?: string; disableRepeatLastData?: boolean }
         ) => EveHistoryService;
         const FakeGatoHistoryService = (FakeGatoHistoryModule as unknown as FakeGatoHistoryFactory)(homebridge);
         this.historyService = new FakeGatoHistoryService('energy', platformAccessory, {
           storage: 'fs',
           log: this.log,
-          filename: endpoint !== undefined ? `${platformAccessory.displayName ?? 'accessory'}_${endpoint}_persist.json` : undefined,
+          // Use the accessory UUID: unique per accessory, unlike the display name.
+          filename: `${platformAccessory.UUID}_persist.json`,
+          // Don't repeat the last sample every 10 minutes: power readings only arrive
+          // when the device reports them, so repeated entries would be fabricated.
+          disableRepeatLastData: true,
         });
         accessory.log.debug(`Configured Eve history service for ${this.serviceName}`);
       }
@@ -257,9 +261,10 @@ export class ElectricalSensorHandler implements ServiceHandler {
       if (this.historyService !== undefined) {
         const power = this.powerExpose !== undefined ? state[this.powerExpose.property] : undefined;
         const entry: Record<string, unknown> = { time: Math.round(Date.now() / 1000) };
-        if (typeof power === 'number') {
-          // Eve energy history encodes power * 10 in 16 bits (max 6553.5 W).
-          entry.power = Math.min(power, 6553.5);
+        if (typeof power === 'number' && Number.isFinite(power)) {
+          // Eve energy history encodes power * 10 in 16 bits (max 6553.5 W) and cannot
+          // represent export (negative) power, so clamp into 0..6553.5.
+          entry.power = Math.min(Math.max(power, 0), 6553.5);
           this.historyService.addEntry(entry as { time: number; power?: number });
           this.log.debug(`Fed Eve history entry for ${this.serviceName}: ${JSON.stringify(entry)}`);
         } else {
