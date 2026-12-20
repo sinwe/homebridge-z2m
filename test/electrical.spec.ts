@@ -508,26 +508,41 @@ describe('Electrical Sensors', () => {
   });
 
   describe('Power history sampler', () => {
-    test('Collapses a burst of reports into one time-weighted average sample', (): void => {
+    test('Collapses a burst of reports in one interval into its time-weighted average', (): void => {
       const sampler = new PowerHistorySampler(60);
-      expect(sampler.add(100, 0)).toBeUndefined();
-      expect(sampler.add(200, 30)).toBeUndefined();
-      expect(sampler.add(300, 40)).toBeUndefined();
-      expect(sampler.add(300, 70)).toEqual({ time: 70, power: 200 });
+      expect(sampler.add(100, 0)).toEqual([]);
+      expect(sampler.add(200, 10)).toEqual([]);
+      expect(sampler.add(300, 20)).toEqual([]);
+      expect(sampler.add(400, 40)).toEqual([]);
+      const samples = sampler.add(400, 60);
+      expect(samples).toHaveLength(1);
+      expect(samples[0].time).toBe(60);
+      // 100 W for 10 s, 200 W for 10 s, 300 W for 20 s and 400 W for 20 s.
+      expect(samples[0].power).toBeCloseTo((100 * 10 + 200 * 10 + 300 * 20 + 400 * 20) / 60, 6);
     });
 
-    test('Emits nothing for a single report and nothing until the interval completed', (): void => {
+    test('Emits one fixed-duration sample per interval when a report overshoots', (): void => {
       const sampler = new PowerHistorySampler(60);
-      expect(sampler.add(500, 0)).toBeUndefined();
-      expect(sampler.add(500, 59)).toBeUndefined();
-      expect(sampler.add(500, 60)).toEqual({ time: 60, power: 500 });
+      expect(sampler.add(100, 0)).toEqual([]);
+      expect(sampler.add(200, 60)).toEqual([{ time: 60, power: 100 }]);
+      expect(sampler.add(200, 180)).toEqual([
+        { time: 120, power: 200 },
+        { time: 180, power: 200 },
+      ]);
+    });
+
+    test('Discards gaps longer than the maximum hold duration', (): void => {
+      const sampler = new PowerHistorySampler(60, 600);
+      expect(sampler.add(500, 0)).toEqual([]);
+      expect(sampler.add(100, 3600)).toEqual([]);
+      expect(sampler.add(100, 3660)).toEqual([{ time: 3660, power: 100 }]);
     });
 
     test('Ignores time going backwards', (): void => {
       const sampler = new PowerHistorySampler(60);
-      expect(sampler.add(100, 100)).toBeUndefined();
-      expect(sampler.add(100, 50)).toBeUndefined();
-      expect(sampler.add(100, 110)).toEqual({ time: 110, power: 100 });
+      expect(sampler.add(100, 100)).toEqual([]);
+      expect(sampler.add(100, 50)).toEqual([]);
+      expect(sampler.add(100, 110)).toEqual([{ time: 110, power: 100 }]);
     });
 
     test('Reset clears the pending interval', (): void => {
@@ -535,8 +550,8 @@ describe('Electrical Sensors', () => {
       sampler.add(100, 0);
       sampler.add(100, 30);
       sampler.reset();
-      expect(sampler.add(100, 100)).toBeUndefined();
-      expect(sampler.add(100, 160)).toEqual({ time: 160, power: 100 });
+      expect(sampler.add(100, 100)).toEqual([]);
+      expect(sampler.add(100, 160)).toEqual([{ time: 160, power: 100 }]);
     });
   });
 
@@ -608,6 +623,11 @@ describe('Electrical Sensors', () => {
         handler.updateState({ power: 9000 });
         expect(fakeGatoMocks.addEntry).toHaveBeenCalledTimes(1);
         expect(fakeGatoMocks.addEntry).toHaveBeenCalledWith({ time: 60, power: 0 });
+
+        vi.setSystemTime(new Date(120_000));
+        handler.updateState({ power: 9000 });
+        expect(fakeGatoMocks.addEntry).toHaveBeenCalledTimes(2);
+        expect(fakeGatoMocks.addEntry).toHaveBeenLastCalledWith({ time: 120, power: 6553.5 });
       } finally {
         vi.useRealTimers();
       }

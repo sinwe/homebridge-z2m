@@ -134,8 +134,12 @@ interface EveHistoryService {
   addEntry(entry: { time: number; power?: number }): void;
 }
 
-// The (per-instance) "global" objects that fakegato-history attaches to the homebridge object.
+// fakegato-history stores its "global" timer and storage on the homebridge object it was
+// given. It keeps a single module-level reference to the last one, so all electrical
+// sensors must share one context; otherwise teardown of one sensor touches another's.
 interface FakeGatoHomebridge {
+  hap?: unknown;
+  user?: { storagePath(): string };
   globalFakeGatoTimer?: {
     getSubscriber?(service: EveHistoryService): unknown;
     unsubscribe(service: EveHistoryService): void;
@@ -146,15 +150,32 @@ interface FakeGatoHomebridge {
   };
 }
 
-// Minimum amount of measured time (in seconds) covered by a single Eve history sample.
-// FakeGato averages samples by count, so reports are collapsed into equal-length,
-// time-weighted average samples to make its average match the actual energy usage.
+let fakeGatoHomebridge: FakeGatoHomebridge | undefined;
+
+function getFakeGatoHomebridge(accessory: BasicAccessory): FakeGatoHomebridge {
+  if (fakeGatoHomebridge === undefined) {
+    const platform = (accessory as unknown as { platform?: { api?: { user?: { storagePath?: () => string } } } }).platform;
+    const storagePath = platform?.api?.user?.storagePath?.() ?? process.cwd();
+    fakeGatoHomebridge = { hap, user: { storagePath: () => storagePath } };
+  }
+  return fakeGatoHomebridge;
+}
+
+// Duration covered by a single Eve history sample. FakeGato averages samples by count,
+// so reports are collapsed into equal-length, time-weighted average samples to make its
+// average match the actual energy usage.
 const EVE_HISTORY_SAMPLE_INTERVAL_SECONDS = 60;
 
+// Maximum time a single report is trusted to represent. Longer gaps between reports are
+// discarded instead of being attributed to the last known value.
+const EVE_HISTORY_MAX_HOLD_SECONDS = 10 * 60;
+
+const TIME_EPSILON = 1e-9;
+
 /**
- * Collapses a burst of power reports into at most one sample per interval, holding the
- * time-weighted average power of that interval. A burst of reports within a minute thus
- * counts as a single (averaged) sample for that minute.
+ * Collapses bursts of power reports into fixed-length samples, each holding the
+ * time-weighted average power of exactly one interval. A burst of reports within a
+ * minute thus counts as a single (averaged) sample for that minute.
  */
 export class PowerHistorySampler {
   private lastPower: number | undefined;
@@ -162,29 +183,43 @@ export class PowerHistorySampler {
   private pendingPowerSeconds = 0;
   private pendingSeconds = 0;
 
-  constructor(private readonly intervalSeconds: number = EVE_HISTORY_SAMPLE_INTERVAL_SECONDS) {}
+  constructor(
+    private readonly intervalSeconds: number = EVE_HISTORY_SAMPLE_INTERVAL_SECONDS,
+    private readonly maxHoldSeconds: number = EVE_HISTORY_MAX_HOLD_SECONDS
+  ) {}
 
-  /** Adds a power report (in W) at the given time (in seconds). Returns a sample when an interval completed. */
-  add(power: number, timeSeconds: number): { time: number; power: number } | undefined {
+  /** Adds a power report (in W) at the given time (in seconds). Returns the samples whose interval completed. */
+  add(power: number, timeSeconds: number): { time: number; power: number }[] {
+    const samples: { time: number; power: number }[] = [];
     if (this.lastPower !== undefined && this.lastTimeSeconds !== undefined) {
-      const elapsed = Math.max(0, timeSeconds - this.lastTimeSeconds);
-      this.pendingPowerSeconds += this.lastPower * elapsed;
-      this.pendingSeconds += elapsed;
+      const elapsed = timeSeconds - this.lastTimeSeconds;
+      if (elapsed > this.maxHoldSeconds) {
+        // Too long since the last report: don't pretend the old value held all this time.
+        this.pendingPowerSeconds = 0;
+        this.pendingSeconds = 0;
+      } else if (elapsed > 0) {
+        let remaining = elapsed;
+        let consumed = 0;
+        while (remaining > TIME_EPSILON) {
+          const chunk = Math.min(remaining, Math.max(0, this.intervalSeconds - this.pendingSeconds));
+          this.pendingPowerSeconds += this.lastPower * chunk;
+          this.pendingSeconds += chunk;
+          remaining -= chunk;
+          consumed += chunk;
+          if (this.pendingSeconds + TIME_EPSILON >= this.intervalSeconds) {
+            samples.push({
+              time: Math.round(this.lastTimeSeconds + consumed),
+              power: this.pendingPowerSeconds / this.pendingSeconds,
+            });
+            this.pendingPowerSeconds = 0;
+            this.pendingSeconds = 0;
+          }
+        }
+      }
     }
     this.lastPower = power;
     this.lastTimeSeconds = timeSeconds;
-
-    if (this.pendingSeconds < this.intervalSeconds) {
-      return undefined;
-    }
-
-    const sample = {
-      time: Math.round(timeSeconds),
-      power: this.pendingPowerSeconds / this.pendingSeconds,
-    };
-    this.pendingPowerSeconds = 0;
-    this.pendingSeconds = 0;
-    return sample;
+    return samples;
   }
 
   reset(): void {
@@ -226,12 +261,7 @@ export class ElectricalSensorHandler implements ServiceHandler {
       // devices share one PlatformAccessory, and fakegato-history reuses a single history
       // service across handlers, which would corrupt per-endpoint histories.
       if (platformAccessory !== undefined && endpoint === undefined) {
-        const platform = (accessory as unknown as { platform?: { api?: { user?: { storagePath?: () => string } } } }).platform;
-        const storagePath = platform?.api?.user?.storagePath?.() ?? process.cwd();
-        const homebridge: FakeGatoHomebridge & { hap: unknown; user: { storagePath: () => string } } = {
-          hap,
-          user: { storagePath: () => storagePath },
-        };
+        const homebridge = getFakeGatoHomebridge(accessory);
         this.fakeGatoHomebridge = homebridge;
         type FakeGatoHistoryFactory = (
           homebridge: unknown
@@ -331,8 +361,8 @@ export class ElectricalSensorHandler implements ServiceHandler {
           // Eve energy history encodes power * 10 in 16 bits (max 6553.5 W) and cannot
           // represent export (negative) power, so clamp into 0..6553.5.
           const clampedPower = Math.min(Math.max(power, 0), 6553.5);
-          const sample = this.historySampler.add(clampedPower, Date.now() / 1000);
-          if (sample !== undefined) {
+          const samples = this.historySampler.add(clampedPower, Date.now() / 1000);
+          for (const sample of samples) {
             this.historyService.addEntry(sample);
             this.log.debug(`Fed Eve history entry for ${this.serviceName}: ${JSON.stringify(sample)}`);
           }
