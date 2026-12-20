@@ -214,6 +214,15 @@ export class Zigbee2mqttAccessory implements BasicAccessory {
     }
   }
 
+  /** Releases resources held by this accessory (timers, history subscriptions) before it is unregistered. */
+  remove(): void {
+    this.updateTimer.stop();
+    for (const handler of this.serviceHandlers.values()) {
+      handler.remove?.();
+    }
+    this.serviceHandlers.clear();
+  }
+
   isServiceHandlerIdKnown(identifier: string): boolean {
     return this.serviceHandlers.has(identifier);
   }

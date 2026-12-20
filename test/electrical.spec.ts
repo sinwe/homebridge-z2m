@@ -1,8 +1,28 @@
 import * as hapNodeJs from '@homebridge/hap-nodejs';
+import { PlatformAccessory } from 'homebridge';
 import { vi } from 'vitest';
+import { mock } from 'vitest-mock-extended';
+import { PowerHistorySampler } from '../src/converters/electrical';
+import { ServiceHandler } from '../src/converters/interfaces';
 import { hap, setHap } from '../src/hap';
 import { ExposesEntry } from '../src/z2mModels';
 import { ServiceHandlersTestHarness } from './testHelpers';
+
+interface MockFakeGatoHomebridge {
+  globalFakeGatoTimer?: { getSubscriber?: () => unknown; unsubscribe: (service: unknown) => void };
+  globalFakeGatoStorage?: { getWriter?: () => unknown; delWriter: (service: unknown) => void };
+}
+
+const fakeGatoMocks = vi.hoisted(() => ({
+  factory: vi.fn(),
+  addEntry: vi.fn(),
+  unsubscribe: vi.fn(),
+  delWriter: vi.fn(),
+}));
+
+vi.mock('fakegato-history', () => ({
+  default: fakeGatoMocks.factory,
+}));
 
 // Custom Service UUID (from homebridge-3em-energy-meter)
 const ELECTRICAL_SERVICE_UUID = '00000001-0000-1777-8000-775D67EC4377';
@@ -484,6 +504,127 @@ describe('Electrical Sensors', () => {
 
       harness.checkExpectedGetableKeys(['active_power']);
       harness.checkSingleUpdateState('{"active_power":150}', ELECTRICAL_SERVICE_UUID, CHARACTERISTIC_WATT, 150);
+    });
+  });
+
+  describe('Power history sampler', () => {
+    test('Collapses a burst of reports into one time-weighted average sample', (): void => {
+      const sampler = new PowerHistorySampler(60);
+      expect(sampler.add(100, 0)).toBeUndefined();
+      expect(sampler.add(200, 30)).toBeUndefined();
+      expect(sampler.add(300, 40)).toBeUndefined();
+      expect(sampler.add(300, 70)).toEqual({ time: 70, power: 200 });
+    });
+
+    test('Emits nothing for a single report and nothing until the interval completed', (): void => {
+      const sampler = new PowerHistorySampler(60);
+      expect(sampler.add(500, 0)).toBeUndefined();
+      expect(sampler.add(500, 59)).toBeUndefined();
+      expect(sampler.add(500, 60)).toEqual({ time: 60, power: 500 });
+    });
+
+    test('Ignores time going backwards', (): void => {
+      const sampler = new PowerHistorySampler(60);
+      expect(sampler.add(100, 100)).toBeUndefined();
+      expect(sampler.add(100, 50)).toBeUndefined();
+      expect(sampler.add(100, 110)).toEqual({ time: 110, power: 100 });
+    });
+
+    test('Reset clears the pending interval', (): void => {
+      const sampler = new PowerHistorySampler(60);
+      sampler.add(100, 0);
+      sampler.add(100, 30);
+      sampler.reset();
+      expect(sampler.add(100, 100)).toBeUndefined();
+      expect(sampler.add(100, 160)).toEqual({ time: 160, power: 100 });
+    });
+  });
+
+  describe('Eve history', () => {
+    let harness: ServiceHandlersTestHarness;
+
+    beforeEach(() => {
+      for (const mockFn of Object.values(fakeGatoMocks)) {
+        mockFn.mockReset();
+      }
+
+      fakeGatoMocks.factory.mockImplementation((homebridge: MockFakeGatoHomebridge) => {
+        homebridge.globalFakeGatoTimer = { getSubscriber: () => ({}), unsubscribe: fakeGatoMocks.unsubscribe };
+        homebridge.globalFakeGatoStorage = { getWriter: () => ({}), delWriter: fakeGatoMocks.delWriter };
+        return class {
+          addEntry = fakeGatoMocks.addEntry;
+        };
+      });
+
+      harness = new ServiceHandlersTestHarness();
+      harness.accessoryMock.getPlatformAccessory.mockReturnValue(mock<PlatformAccessory>({ displayName: 'Plug', UUID: 'test-uuid' }));
+
+      harness.getOrAddHandler(ELECTRICAL_SERVICE_UUID);
+      harness.prepareCreationMocks();
+      harness.callCreators([
+        {
+          name: 'power',
+          access: 1,
+          type: 'numeric',
+          property: 'power',
+          unit: 'W',
+        },
+      ]);
+    });
+
+    const getHandler = (): ServiceHandler => {
+      expect(harness.accessoryMock.registerServiceHandler).toHaveBeenCalledTimes(1);
+      return harness.accessoryMock.registerServiceHandler.mock.calls[0][0];
+    };
+
+    test('Collapses bursty updates into one averaged sample per minute', (): void => {
+      vi.useFakeTimers();
+      try {
+        const handler = getHandler();
+
+        vi.setSystemTime(new Date(0));
+        handler.updateState({ power: 100 });
+        vi.setSystemTime(new Date(30_000));
+        handler.updateState({ power: 200 });
+        expect(fakeGatoMocks.addEntry).not.toHaveBeenCalled();
+
+        vi.setSystemTime(new Date(60_000));
+        handler.updateState({ power: 300 });
+        expect(fakeGatoMocks.addEntry).toHaveBeenCalledTimes(1);
+        expect(fakeGatoMocks.addEntry).toHaveBeenCalledWith({ time: 60, power: 150 });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    test('Clamps power into the Eve history range before sampling', (): void => {
+      vi.useFakeTimers();
+      try {
+        const handler = getHandler();
+
+        vi.setSystemTime(new Date(0));
+        handler.updateState({ power: -50 });
+        vi.setSystemTime(new Date(60_000));
+        handler.updateState({ power: 9000 });
+        expect(fakeGatoMocks.addEntry).toHaveBeenCalledTimes(1);
+        expect(fakeGatoMocks.addEntry).toHaveBeenCalledWith({ time: 60, power: 0 });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    test('Releases timer and storage subscriptions on removal', (): void => {
+      const handler = getHandler();
+      handler.remove?.();
+
+      expect(fakeGatoMocks.unsubscribe).toHaveBeenCalledTimes(1);
+      expect(fakeGatoMocks.delWriter).toHaveBeenCalledTimes(1);
+      expect(fakeGatoMocks.unsubscribe.mock.calls[0][0]).toBe(fakeGatoMocks.delWriter.mock.calls[0][0]);
+
+      // Removal should be idempotent.
+      handler.remove?.();
+      expect(fakeGatoMocks.unsubscribe).toHaveBeenCalledTimes(1);
+      expect(fakeGatoMocks.delWriter).toHaveBeenCalledTimes(1);
     });
   });
 });

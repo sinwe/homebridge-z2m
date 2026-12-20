@@ -36,6 +36,8 @@ export interface ServiceHandler {
   identifier: string;
   getableKeys: string[];
   updateState(state: Record<string, unknown>): void;
+  /** Optional cleanup, called when the handler is no longer needed (e.g. accessory removal). */
+  remove?(): void;
 }
 
 export interface ConverterConfigurationRegistry {

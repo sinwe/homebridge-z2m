@@ -134,6 +134,67 @@ interface EveHistoryService {
   addEntry(entry: { time: number; power?: number }): void;
 }
 
+// The (per-instance) "global" objects that fakegato-history attaches to the homebridge object.
+interface FakeGatoHomebridge {
+  globalFakeGatoTimer?: {
+    getSubscriber?(service: EveHistoryService): unknown;
+    unsubscribe(service: EveHistoryService): void;
+  };
+  globalFakeGatoStorage?: {
+    getWriter?(service: EveHistoryService): unknown;
+    delWriter(service: EveHistoryService): void;
+  };
+}
+
+// Minimum amount of measured time (in seconds) covered by a single Eve history sample.
+// FakeGato averages samples by count, so reports are collapsed into equal-length,
+// time-weighted average samples to make its average match the actual energy usage.
+const EVE_HISTORY_SAMPLE_INTERVAL_SECONDS = 60;
+
+/**
+ * Collapses a burst of power reports into at most one sample per interval, holding the
+ * time-weighted average power of that interval. A burst of reports within a minute thus
+ * counts as a single (averaged) sample for that minute.
+ */
+export class PowerHistorySampler {
+  private lastPower: number | undefined;
+  private lastTimeSeconds: number | undefined;
+  private pendingPowerSeconds = 0;
+  private pendingSeconds = 0;
+
+  constructor(private readonly intervalSeconds: number = EVE_HISTORY_SAMPLE_INTERVAL_SECONDS) {}
+
+  /** Adds a power report (in W) at the given time (in seconds). Returns a sample when an interval completed. */
+  add(power: number, timeSeconds: number): { time: number; power: number } | undefined {
+    if (this.lastPower !== undefined && this.lastTimeSeconds !== undefined) {
+      const elapsed = Math.max(0, timeSeconds - this.lastTimeSeconds);
+      this.pendingPowerSeconds += this.lastPower * elapsed;
+      this.pendingSeconds += elapsed;
+    }
+    this.lastPower = power;
+    this.lastTimeSeconds = timeSeconds;
+
+    if (this.pendingSeconds < this.intervalSeconds) {
+      return undefined;
+    }
+
+    const sample = {
+      time: Math.round(timeSeconds),
+      power: this.pendingPowerSeconds / this.pendingSeconds,
+    };
+    this.pendingPowerSeconds = 0;
+    this.pendingSeconds = 0;
+    return sample;
+  }
+
+  reset(): void {
+    this.lastPower = undefined;
+    this.lastTimeSeconds = undefined;
+    this.pendingPowerSeconds = 0;
+    this.pendingSeconds = 0;
+  }
+}
+
 export class ElectricalSensorHandler implements ServiceHandler {
   protected log: BasicLogger;
   protected monitors: CharacteristicMonitor[] = [];
@@ -148,6 +209,8 @@ export class ElectricalSensorHandler implements ServiceHandler {
 
   // Eve history service (optional). Exposes consumption history to the Eve app.
   protected historyService?: EveHistoryService;
+  private fakeGatoHomebridge?: FakeGatoHomebridge;
+  private readonly historySampler = new PowerHistorySampler();
 
   constructor(accessory: BasicAccessory, electricalExposes: ElectricalExposes, endpoint: string | undefined) {
     this.log = accessory.log;
@@ -165,7 +228,11 @@ export class ElectricalSensorHandler implements ServiceHandler {
       if (platformAccessory !== undefined && endpoint === undefined) {
         const platform = (accessory as unknown as { platform?: { api?: { user?: { storagePath?: () => string } } } }).platform;
         const storagePath = platform?.api?.user?.storagePath?.() ?? process.cwd();
-        const homebridge = { hap, user: { storagePath: () => storagePath } };
+        const homebridge: FakeGatoHomebridge & { hap: unknown; user: { storagePath: () => string } } = {
+          hap,
+          user: { storagePath: () => storagePath },
+        };
+        this.fakeGatoHomebridge = homebridge;
         type FakeGatoHistoryFactory = (
           homebridge: unknown
         ) => new (
@@ -260,13 +327,15 @@ export class ElectricalSensorHandler implements ServiceHandler {
     try {
       if (this.historyService !== undefined) {
         const power = this.powerExpose !== undefined ? state[this.powerExpose.property] : undefined;
-        const entry: Record<string, unknown> = { time: Math.round(Date.now() / 1000) };
         if (typeof power === 'number' && Number.isFinite(power)) {
           // Eve energy history encodes power * 10 in 16 bits (max 6553.5 W) and cannot
           // represent export (negative) power, so clamp into 0..6553.5.
-          entry.power = Math.min(Math.max(power, 0), 6553.5);
-          this.historyService.addEntry(entry as { time: number; power?: number });
-          this.log.debug(`Fed Eve history entry for ${this.serviceName}: ${JSON.stringify(entry)}`);
+          const clampedPower = Math.min(Math.max(power, 0), 6553.5);
+          const sample = this.historySampler.add(clampedPower, Date.now() / 1000);
+          if (sample !== undefined) {
+            this.historyService.addEntry(sample);
+            this.log.debug(`Fed Eve history entry for ${this.serviceName}: ${JSON.stringify(sample)}`);
+          }
         } else {
           this.log.debug(`No power reading for ${this.serviceName}; skipping Eve history sample.`);
         }
@@ -274,6 +343,28 @@ export class ElectricalSensorHandler implements ServiceHandler {
     } catch (error) {
       this.log.debug(`Eve history update failed for ${this.serviceName}: ${error}`);
     }
+  }
+
+  /** Releases the Eve history timer/storage subscriptions when this handler is no longer used. */
+  remove(): void {
+    this.historySampler.reset();
+    if (this.historyService === undefined) {
+      return;
+    }
+
+    try {
+      const timer = this.fakeGatoHomebridge?.globalFakeGatoTimer;
+      if (timer !== undefined && timer.getSubscriber?.(this.historyService) !== undefined) {
+        timer.unsubscribe(this.historyService);
+      }
+      const storage = this.fakeGatoHomebridge?.globalFakeGatoStorage;
+      if (storage !== undefined && storage.getWriter?.(this.historyService) !== undefined) {
+        storage.delWriter(this.historyService);
+      }
+    } catch (error) {
+      this.log.debug(`Eve history teardown failed for ${this.serviceName}: ${error}`);
+    }
+    this.historyService = undefined;
   }
 
   static generateIdentifier(endpoint: string | undefined): string {
