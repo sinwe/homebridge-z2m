@@ -147,9 +147,16 @@ interface FakeGatoHomebridge {
   globalFakeGatoStorage?: {
     getWriter?(service: EveHistoryService): unknown;
     delWriter(service: EveHistoryService): void;
-    /** Set while fakegato has a write in progress (retries are scheduled every 100 ms). */
-    writing?: boolean;
   };
+}
+
+interface FakeGatoWriter {
+  service?: EveHistoryService;
+  storage?: string;
+  storageHandler?: { writeFile(path: string, data: string, encoding: string, callback: (error: unknown) => void): void };
+  path?: string;
+  fileName?: string;
+  callback?: unknown;
 }
 
 let fakeGatoHomebridge: FakeGatoHomebridge | undefined;
@@ -174,31 +181,32 @@ const EVE_HISTORY_MAX_HOLD_SECONDS = 10 * 60;
 
 const TIME_EPSILON = 1e-9;
 
-// fakegato retries a queued write every 100 ms while the shared storage is busy. Deleting
-// a writer while such a retry is pending makes it dereference a missing writer, which
-// throws and leaves the shared storage stuck. Only delete once it stayed idle for a
-// full retry window.
-const FAKE_GATO_WRITE_RETRY_MS = 100;
-const FAKE_GATO_IDLE_CHECK_MS = 25;
+// fakegato retries a queued write every 100 ms and has no way to cancel that retry.
+// Deleting the writer while a retry is pending makes it dereference a missing writer,
+// which throws outside any of our try/catch blocks and leaves the shared storage stuck.
+// Instead the writer is retired in place: it keeps answering lookups (through a WeakRef,
+// so the removed accessory can still be collected) but discards any pending write.
+function retireStorageWriter(storage: NonNullable<FakeGatoHomebridge['globalFakeGatoStorage']>, service: EveHistoryService): void {
+  const writer = storage.getWriter?.(service) as FakeGatoWriter | undefined;
+  if (writer === undefined) {
+    return;
+  }
 
-function releaseStorageWriter(storage: NonNullable<FakeGatoHomebridge['globalFakeGatoStorage']>, service: EveHistoryService): void {
-  let idleMs = 0;
-  const check = (): void => {
-    if (storage.getWriter?.(service) === undefined) {
-      return;
-    }
-    if (storage.writing === true) {
-      idleMs = 0;
-    } else {
-      idleMs += FAKE_GATO_IDLE_CHECK_MS;
-      if (idleMs > FAKE_GATO_WRITE_RETRY_MS) {
-        storage.delWriter(service);
-        return;
-      }
-    }
-    setTimeout(check, FAKE_GATO_IDLE_CHECK_MS);
+  const weakService = new WeakRef(service);
+  Object.defineProperty(writer, 'service', {
+    get: () => weakService.deref(),
+    configurable: true,
+  });
+
+  writer.storage = 'fs';
+  writer.path = '';
+  writer.fileName = '';
+  writer.callback = undefined;
+  writer.storageHandler = {
+    // Discard the write; the entry itself stays, as fakegato may still retry it and
+    // deleting it is exactly what would make the retry throw.
+    writeFile: (_path, _data, _encoding, callback) => callback(null),
   };
-  check();
 }
 
 /**
@@ -423,7 +431,7 @@ export class ElectricalSensorHandler implements ServiceHandler {
       }
       const storage = this.fakeGatoHomebridge?.globalFakeGatoStorage;
       if (storage !== undefined && storage.getWriter?.(this.historyService) !== undefined) {
-        releaseStorageWriter(storage, this.historyService);
+        retireStorageWriter(storage, this.historyService);
       }
     } catch (error) {
       this.log.debug(`Eve history teardown failed for ${this.serviceName}: ${error}`);

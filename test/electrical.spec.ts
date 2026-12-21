@@ -10,7 +10,7 @@ import { ServiceHandlersTestHarness } from './testHelpers';
 
 interface MockFakeGatoHomebridge {
   globalFakeGatoTimer?: { getSubscriber?: () => unknown; unsubscribe: (service: unknown) => void };
-  globalFakeGatoStorage?: { getWriter?: () => unknown; delWriter: (service: unknown) => void; writing?: boolean };
+  globalFakeGatoStorage?: { getWriter?: () => unknown; delWriter: (service: unknown) => void };
 }
 
 const fakeGatoMocks = vi.hoisted(() => ({
@@ -557,7 +557,17 @@ describe('Electrical Sensors', () => {
   });
 
   describe('Eve history', () => {
+    interface MockWriter {
+      service?: unknown;
+      storage?: string;
+      storageHandler?: { writeFile: (path: string, data: string, encoding: string, callback: (error: unknown) => void) => void };
+      path?: string;
+      fileName?: string;
+      callback?: unknown;
+    }
+
     let harness: ServiceHandlersTestHarness;
+    let writer: MockWriter;
     let storage: MockFakeGatoHomebridge['globalFakeGatoStorage'];
 
     beforeEach(() => {
@@ -565,7 +575,8 @@ describe('Electrical Sensors', () => {
         mockFn.mockReset();
       }
 
-      storage = { getWriter: () => ({}), delWriter: fakeGatoMocks.delWriter, writing: false };
+      writer = {};
+      storage = { getWriter: () => writer, delWriter: fakeGatoMocks.delWriter };
       fakeGatoMocks.factory.mockImplementation((homebridge: MockFakeGatoHomebridge) => {
         homebridge.globalFakeGatoTimer = { getSubscriber: () => ({}), unsubscribe: fakeGatoMocks.unsubscribe };
         homebridge.globalFakeGatoStorage = storage;
@@ -636,46 +647,27 @@ describe('Electrical Sensors', () => {
       }
     });
 
-    test('Releases timer and storage subscriptions on removal', (): void => {
-      vi.useFakeTimers();
-      try {
-        const handler = getHandler();
-        handler.remove?.();
+    test('Retires the writer so pending retries stay safe on removal', (): void => {
+      const handler = getHandler();
+      const historyService = (handler as unknown as { historyService?: unknown }).historyService;
+      expect(historyService).toBeDefined();
 
-        expect(fakeGatoMocks.unsubscribe).toHaveBeenCalledTimes(1);
-        expect(fakeGatoMocks.delWriter).not.toHaveBeenCalled();
+      handler.remove?.();
 
-        // The writer is only deleted after the storage stayed idle for a retry window.
-        vi.advanceTimersByTime(200);
-        expect(fakeGatoMocks.delWriter).toHaveBeenCalledTimes(1);
-        expect(fakeGatoMocks.unsubscribe.mock.calls[0][0]).toBe(fakeGatoMocks.delWriter.mock.calls[0][0]);
+      expect(fakeGatoMocks.unsubscribe).toHaveBeenCalledTimes(1);
+      // The writer is not deleted: a pending fakegato retry may still reference it.
+      expect(fakeGatoMocks.delWriter).not.toHaveBeenCalled();
+      expect(writer.service).toBe(historyService);
 
-        // Removal should be idempotent.
-        handler.remove?.();
-        vi.advanceTimersByTime(200);
-        expect(fakeGatoMocks.unsubscribe).toHaveBeenCalledTimes(1);
-        expect(fakeGatoMocks.delWriter).toHaveBeenCalledTimes(1);
-      } finally {
-        vi.useRealTimers();
-      }
-    });
+      // The pending retry now completes harmlessly.
+      const callback = vi.fn();
+      writer.storageHandler!.writeFile('', '', 'utf8', callback);
+      expect(callback).toHaveBeenCalledWith(null);
+      expect(fakeGatoMocks.delWriter).not.toHaveBeenCalled();
 
-    test('Defers writer deletion while the shared storage is busy', (): void => {
-      vi.useFakeTimers();
-      try {
-        storage!.writing = true;
-        const handler = getHandler();
-        handler.remove?.();
-
-        vi.advanceTimersByTime(500);
-        expect(fakeGatoMocks.delWriter).not.toHaveBeenCalled();
-
-        storage!.writing = false;
-        vi.advanceTimersByTime(200);
-        expect(fakeGatoMocks.delWriter).toHaveBeenCalledTimes(1);
-      } finally {
-        vi.useRealTimers();
-      }
+      // Removal should be idempotent.
+      handler.remove?.();
+      expect(fakeGatoMocks.unsubscribe).toHaveBeenCalledTimes(1);
     });
   });
 });
