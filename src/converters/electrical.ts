@@ -147,6 +147,8 @@ interface FakeGatoHomebridge {
   globalFakeGatoStorage?: {
     getWriter?(service: EveHistoryService): unknown;
     delWriter(service: EveHistoryService): void;
+    /** Set while fakegato has a write in progress (retries are scheduled every 100 ms). */
+    writing?: boolean;
   };
 }
 
@@ -172,6 +174,33 @@ const EVE_HISTORY_MAX_HOLD_SECONDS = 10 * 60;
 
 const TIME_EPSILON = 1e-9;
 
+// fakegato retries a queued write every 100 ms while the shared storage is busy. Deleting
+// a writer while such a retry is pending makes it dereference a missing writer, which
+// throws and leaves the shared storage stuck. Only delete once it stayed idle for a
+// full retry window.
+const FAKE_GATO_WRITE_RETRY_MS = 100;
+const FAKE_GATO_IDLE_CHECK_MS = 25;
+
+function releaseStorageWriter(storage: NonNullable<FakeGatoHomebridge['globalFakeGatoStorage']>, service: EveHistoryService): void {
+  let idleMs = 0;
+  const check = (): void => {
+    if (storage.getWriter?.(service) === undefined) {
+      return;
+    }
+    if (storage.writing === true) {
+      idleMs = 0;
+    } else {
+      idleMs += FAKE_GATO_IDLE_CHECK_MS;
+      if (idleMs > FAKE_GATO_WRITE_RETRY_MS) {
+        storage.delWriter(service);
+        return;
+      }
+    }
+    setTimeout(check, FAKE_GATO_IDLE_CHECK_MS);
+  };
+  check();
+}
+
 /**
  * Collapses bursts of power reports into fixed-length samples, each holding the
  * time-weighted average power of exactly one interval. A burst of reports within a
@@ -193,6 +222,11 @@ export class PowerHistorySampler {
     const samples: { time: number; power: number }[] = [];
     if (this.lastPower !== undefined && this.lastTimeSeconds !== undefined) {
       const elapsed = timeSeconds - this.lastTimeSeconds;
+      if (elapsed < 0) {
+        // Ignore out-of-order reports completely: replacing the baseline would make
+        // the next interval overlap with a sample that was already emitted.
+        return samples;
+      }
       if (elapsed > this.maxHoldSeconds) {
         // Too long since the last report: don't pretend the old value held all this time.
         this.pendingPowerSeconds = 0;
@@ -389,7 +423,7 @@ export class ElectricalSensorHandler implements ServiceHandler {
       }
       const storage = this.fakeGatoHomebridge?.globalFakeGatoStorage;
       if (storage !== undefined && storage.getWriter?.(this.historyService) !== undefined) {
-        storage.delWriter(this.historyService);
+        releaseStorageWriter(storage, this.historyService);
       }
     } catch (error) {
       this.log.debug(`Eve history teardown failed for ${this.serviceName}: ${error}`);

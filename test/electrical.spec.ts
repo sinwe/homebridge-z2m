@@ -10,7 +10,7 @@ import { ServiceHandlersTestHarness } from './testHelpers';
 
 interface MockFakeGatoHomebridge {
   globalFakeGatoTimer?: { getSubscriber?: () => unknown; unsubscribe: (service: unknown) => void };
-  globalFakeGatoStorage?: { getWriter?: () => unknown; delWriter: (service: unknown) => void };
+  globalFakeGatoStorage?: { getWriter?: () => unknown; delWriter: (service: unknown) => void; writing?: boolean };
 }
 
 const fakeGatoMocks = vi.hoisted(() => ({
@@ -541,8 +541,9 @@ describe('Electrical Sensors', () => {
     test('Ignores time going backwards', (): void => {
       const sampler = new PowerHistorySampler(60);
       expect(sampler.add(100, 100)).toEqual([]);
-      expect(sampler.add(100, 50)).toEqual([]);
-      expect(sampler.add(100, 110)).toEqual([{ time: 110, power: 100 }]);
+      // Out-of-order report: fully ignored, including its power value.
+      expect(sampler.add(200, 50)).toEqual([]);
+      expect(sampler.add(100, 160)).toEqual([{ time: 160, power: 100 }]);
     });
 
     test('Reset clears the pending interval', (): void => {
@@ -557,15 +558,17 @@ describe('Electrical Sensors', () => {
 
   describe('Eve history', () => {
     let harness: ServiceHandlersTestHarness;
+    let storage: MockFakeGatoHomebridge['globalFakeGatoStorage'];
 
     beforeEach(() => {
       for (const mockFn of Object.values(fakeGatoMocks)) {
         mockFn.mockReset();
       }
 
+      storage = { getWriter: () => ({}), delWriter: fakeGatoMocks.delWriter, writing: false };
       fakeGatoMocks.factory.mockImplementation((homebridge: MockFakeGatoHomebridge) => {
         homebridge.globalFakeGatoTimer = { getSubscriber: () => ({}), unsubscribe: fakeGatoMocks.unsubscribe };
-        homebridge.globalFakeGatoStorage = { getWriter: () => ({}), delWriter: fakeGatoMocks.delWriter };
+        homebridge.globalFakeGatoStorage = storage;
         return class {
           addEntry = fakeGatoMocks.addEntry;
         };
@@ -634,17 +637,45 @@ describe('Electrical Sensors', () => {
     });
 
     test('Releases timer and storage subscriptions on removal', (): void => {
-      const handler = getHandler();
-      handler.remove?.();
+      vi.useFakeTimers();
+      try {
+        const handler = getHandler();
+        handler.remove?.();
 
-      expect(fakeGatoMocks.unsubscribe).toHaveBeenCalledTimes(1);
-      expect(fakeGatoMocks.delWriter).toHaveBeenCalledTimes(1);
-      expect(fakeGatoMocks.unsubscribe.mock.calls[0][0]).toBe(fakeGatoMocks.delWriter.mock.calls[0][0]);
+        expect(fakeGatoMocks.unsubscribe).toHaveBeenCalledTimes(1);
+        expect(fakeGatoMocks.delWriter).not.toHaveBeenCalled();
 
-      // Removal should be idempotent.
-      handler.remove?.();
-      expect(fakeGatoMocks.unsubscribe).toHaveBeenCalledTimes(1);
-      expect(fakeGatoMocks.delWriter).toHaveBeenCalledTimes(1);
+        // The writer is only deleted after the storage stayed idle for a retry window.
+        vi.advanceTimersByTime(200);
+        expect(fakeGatoMocks.delWriter).toHaveBeenCalledTimes(1);
+        expect(fakeGatoMocks.unsubscribe.mock.calls[0][0]).toBe(fakeGatoMocks.delWriter.mock.calls[0][0]);
+
+        // Removal should be idempotent.
+        handler.remove?.();
+        vi.advanceTimersByTime(200);
+        expect(fakeGatoMocks.unsubscribe).toHaveBeenCalledTimes(1);
+        expect(fakeGatoMocks.delWriter).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    test('Defers writer deletion while the shared storage is busy', (): void => {
+      vi.useFakeTimers();
+      try {
+        storage!.writing = true;
+        const handler = getHandler();
+        handler.remove?.();
+
+        vi.advanceTimersByTime(500);
+        expect(fakeGatoMocks.delWriter).not.toHaveBeenCalled();
+
+        storage!.writing = false;
+        vi.advanceTimersByTime(200);
+        expect(fakeGatoMocks.delWriter).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });
